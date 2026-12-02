@@ -45,9 +45,10 @@ const CONFIG = {
   yFree: [-9000, 3300],         // 위쪽 구간 경유점들의 Y 범위
   topZJitter: 600,              // 선마다 출발 Z를 다르게 (topZ ~ topZ + 이 값)
   waypoints: [1, 4],            // 출발점과 분기점 사이 경유점 개수
-  waypointZJitter: 200,
-  maxSlope: 1.8,                // 경유점 사이 Y 이동 / Z 이동 최대 비율 (너무 눕지 않게)         // 경유점 Z 흔들림 (Z로 살짝 거슬러 올라가는 굽이도 허용)
-  tension: [0.4, 1.25],          // 곡선의 탄력 (클수록 크게 휘어 돌아감)
+  waypointZJitter: 200,         // 경유점 Z 흔들림 (Z로 살짝 거슬러 올라가는 굽이도 허용)
+  maxSlope: 1.8,                // 경유점 사이 Y 이동 / Z 이동 최대 비율 (너무 눕지 않게)
+  tension: [0.4, 1.25],         // 곡선의 탄력 (클수록 크게 휘어 돌아감)
+  topExtend: 14000,             // 출발점 위로 더 이어지는 길이 (줌아웃해도 선의 시작이 안 보이게)
   arriveAngle: 0.38,            // 분기점에 들어오는/나가는 방향의 최대 각도 (× PI, Z축 기준, Y쪽으로 기울어짐)
 
   // 아래 구간: X 방향 분기 (첫 화면에서 보임)
@@ -57,8 +58,8 @@ const CONFIG = {
   xWobble: 45,                  // 진행할수록 커지는 X 방향 흔들림
   bendLength: [250, 1200],      // 분기점에서의 Y 방향 기울기가 진행 방향으로 돌아오는 거리
   yWander: 0.45,                // 아래 구간에서 Y-Z 방향이 제멋대로 꺾이는 정도 (rad)
-  lowerLength: 9000,            // 아래 구간 전체 길이 (어느 시점에서도 화면 밖까지 이어지도록)
-  lowerSegments: 300,           // 아래 구간 정점 수
+  lowerLength: 16000,           // 아래 구간 전체 길이 (최대로 줌아웃해도 선의 끝이 안 보이게)
+  lowerSegments: 420,           // 아래 구간 정점 수 (분기점 근처는 촘촘하게, 멀어질수록 성기게)
 
   segments: 90,                 // 구간당 정점 수
 
@@ -83,6 +84,8 @@ const CONFIG = {
     brightness: 0.75,           // 빛 밝기 (0~1+)
     weightScale: 1.8,          // 빛이 지나는 부분의 선 두께 배율
     pause: [0.5, 6.0],          // 선마다 랜덤: 한 번 흐른 뒤 다음 빛까지 쉬는 시간 (초)
+    lowerReach: 9000,           // 빛은 선의 원래 출발점부터 분기점 아래 이 거리까지만 흐른다
+    fade: 1500,                 // 그 구간의 양 끝에서 빛이 서서히 나타나고 사라지는 거리
   },
 
   // 축 기준 시점 자동 맞춤
@@ -92,6 +95,11 @@ const CONFIG = {
     z: 10,                      // Z축 기준 시점 (위/아래에서 내려다보기)
     delay: 0.25,                // 마우스를 놓은 / 휠을 멈춘 뒤 이만큼(초) 지나면 맞추기 시작
     speed: 6,                   // 맞춰지는 속도 (클수록 빠름)
+  },
+
+  // 줌아웃 제한: Y축 기준 시점에서 선이 없는 빈 곳이 보이지 않도록
+  zoom: {
+    coverHalfWidth: 4800,       // 회전 중심에서 좌우로 이만큼까지만 화면에 들어오게
   },
 
   // bloom
@@ -142,6 +150,7 @@ function draw() {
   // 1) 흐르는 빛만 먼저 그리고, 그 상태로 빛 전용 bloom을 만든다
   sceneFb.begin();
   orbitControl();               // 마우스 드래그로 시점 회전
+  limitZoomOut();               // 줌아웃 최대 거리 제한
   snapToAxisView();             // 축 기준 시점 근처면 정확한 방향으로 맞춤
   background(0);
   drawPulses(millis() / 1000);
@@ -208,7 +217,8 @@ function generateBranchYs(n) {
 
 // 5-2. 위쪽 구간: 선마다 자기만의 (Y, Z)에서 출발해, 임의의 경유점들을 Hermite 곡선으로
 //      자유롭게 휘어 지나 분기점 (0, yb, branchZ)에 도착한다. 모든 점이 X = 0 평면 안에 있다.
-//      다른 선과 합쳐지거나 갈라지지 않는다.
+//      다른 선과 합쳐지거나 갈라지지 않는다. 출발점 위로는 아주 길게 연장된다.
+//      반환: { pts, startIdx }  (startIdx = 원래 출발점의 정점 번호, 빛이 흐르기 시작하는 곳)
 function generateUpperPath(yb, angle) {
   const zb = CONFIG.branchZ;
   const z0 = CONFIG.topZ + random(CONFIG.topZJitter);
@@ -242,10 +252,10 @@ function generateUpperPath(yb, angle) {
     return { y: (P[i + 1].y - P[i - 1].y) * t, z: (P[i + 1].z - P[i - 1].z) * t };
   });
 
-  const pts = [];
+  const pts = upperExtension(P[0], T[0]);
   const per = ceil(CONFIG.segments / (n - 1));
   for (let i = 0; i < n - 1; i++) {
-    for (let j = (i === 0 ? 0 : 1); j <= per; j++) {
+    for (let j = 1; j <= per; j++) {               // 각 구간의 첫 점은 앞 구간의 끝점과 같음
       const q = hermite(P[i], T[i], P[i + 1], T[i + 1], j / per);
       pts.push({
         x: 0,
@@ -254,7 +264,25 @@ function generateUpperPath(yb, angle) {
       });
     }
   }
-  return pts;
+  return { pts, startIdx: 60 };
+}
+
+// 출발점 위쪽 연장: 아주 위(Z = 출발점 - topExtend)에서 내려와 출발점에 매끄럽게 이어진다.
+// 줌아웃했을 때 선이 갑자기 시작되는 게 보이지 않게 하기 위한 부분. X = 0 평면 안.
+function upperExtension(start, startTangent) {
+  const ext = CONFIG.topExtend;
+  const far = {
+    y: constrain(start.y + random(-1, 1) * ext * 0.15, ...CONFIG.yFree),
+    z: start.z - ext,
+  };
+  const tm = createVector(startTangent.y, startTangent.z).setMag(ext * 0.4);
+  const n = 60;
+  const pts = [];
+  for (let j = 0; j <= n; j++) {
+    const q = hermite(far, { y: 0, z: ext * 0.4 }, start, { y: tm.x, z: tm.y }, j / n);
+    pts.push({ x: 0, y: constrain(q.y, ...CONFIG.yLimit), z: min(q.z, start.z) });
+  }
+  return pts;   // 마지막 점 = 출발점
 }
 
 // 5-3. 아래 구간: 분기점에서 X 방향으로 흩어진다.
@@ -270,7 +298,6 @@ function generateXBranches(ys, angles) {
   let mainIdx = 0;
   for (let i = 1; i < n; i++) if (abs(xs[i]) < abs(xs[mainIdx])) mainIdx = i;
 
-  const step = CONFIG.lowerLength / CONFIG.lowerSegments;
 
   return ys.map((yb, i) => {
     const isMain = i === mainIdx;
@@ -284,8 +311,11 @@ function generateXBranches(ys, angles) {
 
     let y = yb, z = CONFIG.branchZ, correction = 0;
     const pts = [];
-    for (let j = 0; j <= CONFIG.lowerSegments; j++) {
-      const d = step * j;                 // 분기점부터 지나온 길이
+    const N = CONFIG.lowerSegments;
+    const distAt = j => CONFIG.lowerLength * pow(j / N, 1.5);   // 분기점 근처 촘촘, 멀수록 성기게
+    for (let j = 0; j <= N; j++) {
+      const d = distAt(j);                // 분기점부터 지나온 길이
+      const step = j < N ? distAt(j + 1) - d : 0;
       const r = d / L;
       const rc = min(r, 2);
 
@@ -333,26 +363,33 @@ function hermite(p0, m0, p1, m1, t) {
 // ---------------------------------------------------------------------
 // 7. 흐르는 빛 (선마다 랜덤)
 //    각 선은 자기만의 속도, 시작 시점, 쉬는 시간을 가진다.
-//    빛은 선의 출발점에서 끝까지 실제 3D 길이를 따라 흐르고, 끝나면 쉬었다가 다시 출발한다.
+//    빛은 선의 원래 출발점에서 분기점 아래 일정 거리까지 실제 3D 길이를 따라 흐르고,
+//    그 구간 양 끝에서는 서서히 나타나고 사라진다. 끝나면 쉬었다가 다시 출발한다.
 // ---------------------------------------------------------------------
 function buildLines() {
   const P = CONFIG.pulse;
   lines = upperPaths.map((up, i) => {
     const low = lowerPaths[i];
-    const pts = up.concat(low.path.slice(1));   // 아래 구간 첫 점 = 위쪽 마지막 점(분기점)
+    const pts = up.pts.concat(low.path.slice(1));   // 아래 구간 첫 점 = 위쪽 마지막 점(분기점)
     const p = [0];
     for (let j = 1; j < pts.length; j++) {
       const a = pts[j - 1], b = pts[j];
       p.push(p[j - 1] + dist(a.x, a.y, a.z, b.x, b.y, b.z));
     }
     const len = p[p.length - 1];
+
+    // 빛이 흐르는 구간: 원래 출발점 ~ 분기점 아래 lowerReach (위아래 연장 부분은 제외)
+    const branchP = p[up.pts.length - 1];
+    const coreStart = p[up.startIdx];
+    const coreEnd = min(len, branchP + P.lowerReach);
+
     const speed = random(...P.speed);
-    const start = -P.headSoft * 6;                       // 머리가 선 밖에서 들어오도록
-    const travel = len + P.tail * 5 - start;              // 꼬리까지 다 빠져나갈 때까지
+    const start = coreStart - P.headSoft * 6;
+    const travel = coreEnd + P.tail * 5 - start;
     const cycle = travel + random(...P.pause) * speed;    // + 쉬는 시간
     return {
       pts, p, len, isMain: low.isMain,
-      pulse: { speed, start, cycle, phase: random(cycle) },
+      pulse: { speed, start, cycle, phase: random(cycle), coreStart, coreEnd },
     };
   });
 }
@@ -381,17 +418,22 @@ function drawPulses(t) {
 
   for (const l of lines) {
     const head = pulseHeadOf(l, t);
-    if (head > l.len + P.tail * 5) continue;            // 쉬는 중
+    const q = l.pulse;
+    if (head > q.coreEnd + P.tail * 5) continue;        // 쉬는 중
+    // 구간 양 끝에서 서서히 나타나고 사라지기
+    const env = easeInOut(constrain((head - q.coreStart) / P.fade, 0, 1))
+              * easeInOut(constrain((q.coreEnd - head) / P.fade, 0, 1));
+    if (env <= 0) continue;
     strokeWeight((l.isMain ? CONFIG.mainWeight : CONFIG.lineWeight) * P.weightScale);
     let open = false;
     for (let j = 0; j < l.pts.length; j++) {
-      const k = pulseIntensity(head, l.p[j]) * P.brightness;
+      const k = pulseIntensity(head, l.p[j]) * P.brightness * env;
       if (k > 0.01) {
         if (!open) { beginShape(); open = true; }
         const c = min(255, 255 * k);
         stroke(c);
-        const q = toP5(l.pts[j].x, l.pts[j].y, l.pts[j].z);
-        vertex(q.x, q.y, q.z);
+        const v = toP5(l.pts[j].x, l.pts[j].y, l.pts[j].z);
+        vertex(v.x, v.y, v.z);
       } else if (open) { endShape(); open = false; }
     }
     if (open) endShape();
@@ -604,4 +646,27 @@ function axisViewTargets(c, d, cur) {
     });
   }
   return out;
+}
+
+
+// ---------------------------------------------------------------------
+// 11. 줌아웃 제한
+//     Y축 기준 시점에서 화면 좌우가 회전 중심 ± coverHalfWidth 를 넘지 않는 거리까지만 줌아웃.
+//     창의 가로세로 비율에 따라 매 프레임 다시 계산한다. (첫 화면 거리보다 가까워지지는 않음)
+// ---------------------------------------------------------------------
+let initialDistance = null;
+
+function limitZoomOut() {
+  const cam = sceneFb.defaultCamera;
+  const c = createVector(cam.centerX, cam.centerY, cam.centerZ);
+  const toEye = createVector(cam.eyeX, cam.eyeY, cam.eyeZ).sub(c);
+  const d = toEye.mag();
+  if (initialDistance === null) initialDistance = d;
+
+  const halfW = tan(CONFIG.fov / 2) * (width / height);   // 거리 1당 화면 반폭
+  const maxD = max(initialDistance, CONFIG.zoom.coverHalfWidth / halfW);
+  if (d <= maxD) return;
+
+  const eye = c.add(toEye.setMag(maxD));
+  cam.camera(eye.x, eye.y, eye.z, cam.centerX, cam.centerY, cam.centerZ, cam.upX, cam.upY, cam.upZ);
 }
